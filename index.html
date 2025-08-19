@@ -1,0 +1,523 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>Hand Pinch Physics — Webcam + MediaPipe + Three.js + Cannon‑es</title>
+  <style>
+    html, body { height: 100%; margin: 0; background: #000; overflow: hidden; font-family: system-ui, -apple-system, Segoe UI, Roboto, Inter, Arial, sans-serif; }
+    #webcam {
+      position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover;
+      transform: scaleX(-1); /* зеркалим селфи-видео для естественного UX */
+      z-index: 0; background: #000;
+    }
+    #three {
+      position: fixed; inset: 0; display: block; z-index: 1;
+      /* Визуально зеркалим 3D, чтобы совпасть с зеркальным видео.
+         В логике расчётов учитываем это и инвертируем X-координату из MediaPipe. */
+      transform: scaleX(-1);
+    }
+    #ui {
+      position: fixed; left: 12px; top: env(safe-area-inset-top, 12px);
+      z-index: 2; color: #fff; background: rgba(0,0,0,.45); backdrop-filter: blur(6px);
+      padding: 10px 12px; border-radius: 10px; line-height: 1.35; user-select: none;
+      max-width: min(92vw, 540px);
+    }
+    #start {
+      appearance: none; border: none; background: #31c27c; color: #041; font-weight: 700;
+      padding: 10px 14px; border-radius: 8px; cursor: pointer; font-size: 14px;
+      box-shadow: 0 4px 16px rgba(0,0,0,.25);
+    }
+    #start[disabled] { opacity: .6; cursor: default; }
+    .kbd { display: inline-block; padding: 0 6px; border-radius: 4px; background: rgba(255,255,255,.12); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    #status { opacity: .85; }
+    #help { margin-top: 8px; font-size: 12.5px; opacity: .9; }
+    #badnews { position: fixed; inset: 0; display: none; place-items: center; z-index: 3; background: rgba(0,0,0,.85); color: #fff; text-align: center; padding: 24px; }
+    #badnews > div { max-width: 680px; }
+    a { color: #9ad; }
+  </style>
+
+  <!-- MediaPipe Hands (UMD, глобальный объект Hands) -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.min.js"></script>
+
+  <!-- Three.js (ES Modules) -->
+  <script type="module" crossorigin src="https://unpkg.com/three@0.160.0/build/three.module.js"></script>
+  <script type="module" crossorigin src="https://unpkg.com/three@0.160.0/examples/jsm/controls/OrbitControls.js"></script>
+
+  <!-- cannon-es (ES Modules) -->
+  <script type="module" crossorigin src="https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js"></script>
+</head>
+<body>
+  <video id="webcam" playsinline muted></video>
+  <canvas id="three"></canvas>
+
+  <div id="ui">
+    <div id="status">Статус: <span id="s">ожидание</span></div>
+    <div id="help">
+      <div><button id="start">Включить камеру</button></div>
+      <div style="margin-top:6px">
+        Щепок (большой+указательный) <b>захватывает</b> ближайший объект, разжатие — <b>отпускает</b>. Объекты подчиняются гравитации.
+      </div>
+      <div style="margin-top:6px">
+        Клавиши: <span class="kbd">N</span> — кинуть новый куб, <span class="kbd">M</span> — шар, <span class="kbd">F</span> — дождь из объектов,
+        <span class="kbd">R</span> — сброс сцены, <span class="kbd">H</span> — подсказки.
+      </div>
+    </div>
+
+  <div id="badnews"><div>
+    <h2>Нужен HTTPS и разрешение камеры</h2>
+    <p>Запустите файл через локальный сервер (например, <code>npx http-server</code>) или разместите на хостинге с HTTPS, затем нажмите «Включить камеру» и дайте доступ.</p>
+  </div></div>
+
+  <!-- Главная логика (одним модульным скриптом) -->
+  <script type="module">
+    import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+    import { OrbitControls } from 'https://unpkg.com/three@0.160.0/examples/jsm/controls/OrbitControls.js';
+    import * as CANNON from 'https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js';
+
+    // ---------- DOM ----------
+    const video = document.getElementById('webcam');
+    const canvas = document.getElementById('three');
+    const statusEl = document.getElementById('s');
+    const startBtn = document.getElementById('start');
+    const helpBox = document.getElementById('help');
+    const badnews = document.getElementById('badnews');
+
+    // ---------- THREE.js ----------
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+
+    const scene = new THREE.Scene();
+    // Камера (приближена к человеческому восприятию)
+    const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.03, 100);
+    camera.position.set(0, 1.2, 2.3);
+
+    // Нежный свет и тени
+    const amb = new THREE.AmbientLight(0xffffff, 0.6);
+    scene.add(amb);
+    const dir = new THREE.DirectionalLight(0xffffff, 0.8);
+    dir.position.set(2, 4, 2);
+    dir.castShadow = true;
+    scene.add(dir);
+
+    // Пол/платформа
+    const floorGeo = new THREE.PlaneGeometry(30, 30);
+    const floorMat = new THREE.MeshStandardMaterial({ color: 0x1a1a1a, metalness: 0.0, roughness: 1.0 });
+    const floor = new THREE.Mesh(floorGeo, floorMat);
+    floor.rotation.x = -Math.PI / 2;
+    floor.receiveShadow = true;
+    scene.add(floor);
+
+    // Необязательные орбитальные контролы (можно вращать камеру мышью — полезно для отладки)
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.enablePan = false;
+    controls.minDistance = 0.6;
+    controls.maxDistance = 6;
+
+    // ---------- CANNON (Physics) ----------
+    const world = new CANNON.World({
+      gravity: new CANNON.Vec3(0, -9.82, 0),
+      allowSleep: true
+    });
+    world.broadphase = new CANNON.SAPBroadphase(world);
+    world.defaultContactMaterial.friction = 0.4;
+    world.defaultContactMaterial.restitution = 0.2;
+
+    // Пол (физика)
+    const groundBody = new CANNON.Body({ mass: 0, shape: new CANNON.Plane(), material: new CANNON.Material('ground') });
+    groundBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+    world.addBody(groundBody);
+
+    // Сопоставление мешей и тел физики
+    const objects = []; // { mesh, body }
+    const tmpVec3 = new THREE.Vector3();
+    const raycaster = new THREE.Raycaster();
+
+    function addBox({ size = 0.16, position = new THREE.Vector3((Math.random()-0.5)*0.8, 1.4 + Math.random()*0.5, (Math.random()-0.5)*0.8) } = {}) {
+      const geo = new THREE.BoxGeometry(size, size, size);
+      const mat = new THREE.MeshStandardMaterial({ color: 0x88c7ff, roughness: 0.5, metalness: 0.1 });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.castShadow = true; mesh.receiveShadow = true;
+      scene.add(mesh);
+
+      const shape = new CANNON.Box(new CANNON.Vec3(size/2, size/2, size/2));
+      const body = new CANNON.Body({ mass: 0.25, shape, position: new CANNON.Vec3(position.x, position.y, position.z) });
+      body.linearDamping = 0.03; body.angularDamping = 0.02;
+      world.addBody(body);
+
+      objects.push({ mesh, body });
+      return { mesh, body };
+    }
+    function addSphere({ radius = 0.11, position = new THREE.Vector3((Math.random()-0.5)*0.8, 1.4 + Math.random()*0.5, (Math.random()-0.5)*0.8) } = {}) {
+      const geo = new THREE.SphereGeometry(radius, 24, 16);
+      const mat = new THREE.MeshStandardMaterial({ color: 0xffb870, roughness: 0.45, metalness: 0.08 });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.castShadow = true; mesh.receiveShadow = true;
+      scene.add(mesh);
+
+      const shape = new CANNON.Sphere(radius);
+      const body = new CANNON.Body({ mass: 0.2, shape, position: new CANNON.Vec3(position.x, position.y, position.z) });
+      body.linearDamping = 0.04; body.angularDamping = 0.03;
+      world.addBody(body);
+
+      objects.push({ mesh, body });
+      return { mesh, body };
+    }
+
+    // Инициализация нескольких объектов
+    for (let i = 0; i < 6; i++) addBox();
+    for (let i = 0; i < 6; i++) addSphere();
+
+    // ---------- Hand (визуализация руки) ----------
+    // Индексы костей (пары точек)
+    const BONES = [
+      // большой
+      [0,1],[1,2],[2,3],[3,4],
+      // указательный
+      [0,5],[5,6],[6,7],[7,8],
+      // средний
+      [0,9],[9,10],[10,11],[11,12],
+      // безымянный
+      [0,13],[13,14],[14,15],[15,16],
+      // мизинец
+      [0,17],[17,18],[18,19],[19,20],
+      // перемычки ладони
+      [5,9],[9,13],[13,17]
+    ];
+    const JOINT_COUNT = 21;
+
+    // Группа "перчатки"
+    const handGroup = new THREE.Group();
+    scene.add(handGroup);
+
+    // Сферы-суставы (instanced mesh для эффективности)
+    const jointGeo = new THREE.SphereGeometry(0.008, 16, 12);
+    const jointMat = new THREE.MeshStandardMaterial({ color: 0xffffff, transparent: true, opacity: 0.35, depthWrite: false });
+    const joints = new THREE.InstancedMesh(jointGeo, jointMat, JOINT_COUNT);
+    joints.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    handGroup.add(joints);
+
+    // «Кости» — набор цилиндров, переиспользуемых и трансформируемых на лету
+    const boneGeo = new THREE.CylinderGeometry(0.004, 0.004, 1, 8, 1, true);
+    const boneMat = new THREE.MeshStandardMaterial({ color: 0xffffff, transparent: true, opacity: 0.25, depthWrite: false });
+    const boneMeshes = BONES.map(() => {
+      const m = new THREE.Mesh(boneGeo, boneMat);
+      m.castShadow = false; m.receiveShadow = false;
+      handGroup.add(m);
+      return m;
+    });
+
+    // Плавная фильтрация (экспоненциальное сглаживание)
+    let smoothLandmarks = null;
+    const SMOOTH_ALPHA = 0.35; // чем меньше, тем сильнее сглаживание
+
+    function lerp(a, b, t) { return a + (b - a) * t; }
+
+    // Проекция нормализованных координат (MediaPipe) в мировые координаты Three:
+    // x,y — нормализованные [0..1]; z — относительный (отрицательный вдаль). Мы инвертируем X
+    // из‑за зеркалирования и делаем грубую оценку глубины через base+scale*(-z).
+    const DEPTH_BASE = 0.7;   // ≈ "средняя" дистанция ладони до камеры (в метрах в нашей сцене)
+    const DEPTH_SCALE = 0.6;  // чувствительность к z MediaPipe
+
+    function mpToWorld(x, y, z) {
+      const xInv = 1 - x; // инверсия X для согласования с зеркальным видео/канвасом
+      const ndc = new THREE.Vector2(xInv * 2 - 1, (1 - y) * 2 - 1); // NDC
+      // Расчёт луча сквозь экранную точку
+      raycaster.setFromCamera(ndc, camera);
+      // Оценка глубины по z MediaPipe (z отрицательный вдаль)
+      const depth = DEPTH_BASE + (-z) * DEPTH_SCALE;
+      const worldPoint = new THREE.Vector3();
+      raycaster.ray.at(depth, worldPoint);
+      return worldPoint;
+    }
+
+    function updateHandVisual(landmarks) {
+      if (!landmarks) {
+        handGroup.visible = false;
+        return;
+      }
+      handGroup.visible = true;
+
+      // Сглаживание
+      if (!smoothLandmarks) {
+        smoothLandmarks = landmarks.map(p => ({...p}));
+      } else {
+        for (let i = 0; i < JOINT_COUNT; i++) {
+          smoothLandmarks[i].x = lerp(smoothLandmarks[i].x, landmarks[i].x, 1 - SMOOTH_ALPHA);
+          smoothLandmarks[i].y = lerp(smoothLandmarks[i].y, landmarks[i].y, 1 - SMOOTH_ALPHA);
+          smoothLandmarks[i].z = lerp(smoothLandmarks[i].z, landmarks[i].z, 1 - SMOOTH_ALPHA);
+        }
+      }
+
+      // 1) суставы (instanced)
+      const dummy = new THREE.Object3D();
+      for (let i = 0; i < JOINT_COUNT; i++) {
+        const p = smoothLandmarks[i];
+        const w = mpToWorld(p.x, p.y, p.z);
+        dummy.position.copy(w);
+        dummy.scale.setScalar(1);
+        dummy.quaternion.identity();
+        dummy.updateMatrix();
+        joints.setMatrixAt(i, dummy.matrix);
+      }
+      joints.instanceMatrix.needsUpdate = true;
+
+      // 2) кости (цилиндры, ориентированные вдоль отрезка)
+      const up = new THREE.Vector3(0, 1, 0);
+      for (let b = 0; b < BONES.length; b++) {
+        const [iA, iB] = BONES[b];
+        const A = smoothLandmarks[iA];
+        const B = smoothLandmarks[iB];
+        const Aw = mpToWorld(A.x, A.y, A.z);
+        const Bw = mpToWorld(B.x, B.y, B.z);
+        const dir = tmpVec3.copy(Bw).sub(Aw);
+        const len = Math.max(0.0001, dir.length());
+        const mid = tmpVec3.copy(Aw).addScaledVector(dir, 0.5);
+
+        const m = boneMeshes[b];
+        m.position.copy(mid);
+        m.scale.set(1, len, 1);
+        const q = new THREE.Quaternion().setFromUnitVectors(up, dir.normalize());
+        m.setRotationFromQuaternion(q);
+      }
+    }
+
+    // ---------- Pinch / Захват ----------
+    const PINCH_IDX = 8;  // указательный (tip)
+    const PINCH_TH  = 4;  // большой (tip)
+    let isPinching = false;
+    let pinchNdX = 0.5, pinchNdY = 0.5;  // последние нормализованные координаты [0..1] для pinch центра
+    let grabbed = null;           // { body, mesh, constraint, handAnchor, grabDist }
+    let lastAnchorPos = new CANNON.Vec3(0,0,0);
+    let lastAnchorVel = new CANNON.Vec3(0,0,0);
+
+    // Кинематическая "якорь‑рука" для Constraints
+    const handAnchor = new CANNON.Body({ mass: 0 });
+    handAnchor.type = CANNON.Body.KINEMATIC;
+    handAnchor.addShape(new CANNON.Sphere(0.001));
+    world.addBody(handAnchor);
+
+    function setStatus(t) { statusEl.textContent = t; }
+
+    function getMeshesArray() { return objects.map(o => o.mesh); }
+    function findIntersectAt(ndx, ndy) {
+      // ndx/ndy — нормализованные [0..1] координаты точки на экране (из MediaPipe)
+      // Для raycaster нужно NDC. ВНИМАНИЕ: инверсия X, т.к. видео и канвас зеркальные.
+      const xInv = 1 - ndx;
+      const ndc = { x: xInv * 2 - 1, y: (1 - ndy) * 2 - 1 };
+      raycaster.setFromCamera(ndc, camera);
+      const hits = raycaster.intersectObjects(getMeshesArray(), false);
+      return hits[0] || null;
+    }
+
+    function beginGrab(ndx, ndy) {
+      if (grabbed) return;
+      const hit = findIntersectAt(ndx, ndy);
+      if (!hit) return;
+
+      // Запоминаем дистанцию до объекта (чтобы дальше двигать "якорь" на той же глубине)
+      const dist = hit.distance;
+      // Локальная точка крепления на теле
+      const target = new CANNON.Vec3(hit.point.x, hit.point.y, hit.point.z);
+      const body = objects.find(o => o.mesh === hit.object)?.body;
+      if (!body) return;
+
+      const localPivot = body.pointToLocalFrame(target);
+      const constraint = new CANNON.PointToPointConstraint(body, localPivot, handAnchor, new CANNON.Vec3(0,0,0));
+      world.addConstraint(constraint);
+
+      grabbed = { body, mesh: hit.object, constraint, grabDist: dist };
+      setStatus('захватили объект');
+    }
+
+    function endGrab() {
+      if (!grabbed) return;
+      world.removeConstraint(grabbed.constraint);
+      grabbed = null;
+      setStatus('отпустили объект');
+    }
+
+    function updateAnchorFromPinch(dt) {
+      if (!isPinching || !grabbed) return;
+      // Пересчитываем мировую точку на том же расстоянии от камеры по текущим экранным координатам pinch
+      const xInv = 1 - pinchNdX;
+      const ndc = new THREE.Vector2(xInv * 2 - 1, (1 - pinchNdY) * 2 - 1);
+      raycaster.setFromCamera(ndc, camera);
+      const p = new THREE.Vector3();
+      raycaster.ray.at(grabbed.grabDist, p);
+
+      // Скорость якоря — для "броска" при отпускании
+      const cur = new CANNON.Vec3(p.x, p.y, p.z);
+      lastAnchorVel.set(
+        (cur.x - lastAnchorPos.x) / Math.max(1e-3, dt),
+        (cur.y - lastAnchorPos.y) / Math.max(1e-3, dt),
+        (cur.z - lastAnchorPos.z) / Math.max(1e-3, dt)
+      );
+      lastAnchorPos.copy(cur);
+
+      handAnchor.position.copy(cur);
+      handAnchor.velocity.copy(lastAnchorVel);
+    }
+
+    // ---------- MediaPipe Hands ----------
+    let mpCamera = null;
+    let lastLandmarks = null;
+
+    async function initHands() {
+      // eslint-disable-next-line no-undef
+      const hands = new Hands({
+        locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+      });
+      hands.setOptions({
+        selfieMode: true,          // зеркалим вход
+        maxNumHands: 1,
+        modelComplexity: 1,
+        minDetectionConfidence: 0.6,
+        minTrackingConfidence: 0.6
+      });
+
+      hands.onResults((results) => {
+        const lm = results.multiHandLandmarks?.[0];
+        if (lm && lm.length === 21) {
+          lastLandmarks = lm; // массив {x,y,z} в [0..1], z — отрицательный вдаль
+          processPinch(lastLandmarks);
+        } else {
+          lastLandmarks = null;
+          if (isPinching) endGrab();
+          isPinching = false;
+        }
+      });
+
+      // eslint-disable-next-line no-undef
+      mpCamera = new Camera(video, {
+        onFrame: async () => { await hands.send({ image: video }); },
+        width: 1280, height: 720
+      });
+      await mpCamera.start();
+    }
+
+    function processPinch(lm) {
+      // Центр щепка — среднее между кончиками большого (4) и указательного (8) пальцев
+      const a = lm[PINCH_TH]; // thumb tip
+      const b = lm[PINCH_IDX]; // index tip
+      const cx = (a.x + b.x) * 0.5;
+      const cy = (a.y + b.y) * 0.5;
+      pinchNdX = cx; pinchNdY = cy;
+
+      // Нормируем порог относительно "размера" руки (дистанция запястье–средний палец)
+      const wrist = lm[0], midTip = lm[12];
+      const handScale = Math.hypot(wrist.x - midTip.x, wrist.y - midTip.y);
+      const dist = Math.hypot(a.x - b.x, a.y - b.y);
+      const THRESH = Math.max(0.03, 0.55 * handScale); // адаптивный порог щепка
+
+      const nowPinch = dist < THRESH;
+
+      // Детектор фронтов — нажали/отпустили
+      if (nowPinch && !isPinching) {
+        beginGrab(pinchNdX, pinchNdY);
+      } else if (!nowPinch && isPinching) {
+        endGrab();
+      }
+      isPinching = nowPinch;
+    }
+
+    // ---------- Сцена/Рендер/Физика цикл ----------
+    let lastTime = performance.now();
+    function animate() {
+      const now = performance.now();
+      const dt = Math.min(0.033, (now - lastTime) / 1000);
+      lastTime = now;
+
+      controls.update();
+
+      // Движение якоря (если держим объект)
+      updateAnchorFromPinch(dt);
+
+      // Шаг физики
+      world.step(1/60, dt, 3);
+
+      // Синхронизация мешей и тел
+      for (const { mesh, body } of objects) {
+        mesh.position.set(body.position.x, body.position.y, body.position.z);
+        mesh.quaternion.set(body.quaternion.x, body.quaternion.y, body.quaternion.z, body.quaternion.w);
+      }
+
+      // Обновляем визуализацию руки
+      updateHandVisual(lastLandmarks);
+
+      renderer.render(scene, camera);
+      requestAnimationFrame(animate);
+    }
+
+    // ---------- Управление/вспомогательное ----------
+    function rain(count = 14) {
+      for (let i = 0; i < count; i++) {
+        (Math.random() < 0.5 ? addBox : addSphere)({
+          position: new THREE.Vector3((Math.random()-0.5)*2.5, 2.2 + Math.random()*0.4, (Math.random()-0.5)*2.5)
+        });
+      }
+    }
+
+    function resetScene() {
+      endGrab();
+      for (const o of objects) {
+        scene.remove(o.mesh);
+        world.removeBody(o.body);
+      }
+      objects.length = 0;
+      for (let i = 0; i < 6; i++) addBox();
+      for (let i = 0; i < 6; i++) addSphere();
+      setStatus('сцена сброшена');
+    }
+
+    window.addEventListener('resize', () => {
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'n' || e.key === 'N') addBox();
+      if (e.key === 'm' || e.key === 'M') addSphere();
+      if (e.key === 'f' || e.key === 'F') rain();
+      if (e.key === 'r' || e.key === 'R') resetScene();
+      if (e.key === 'h' || e.key === 'H') {
+        helpBox.style.display = (helpBox.style.display === 'none' ? '' : 'none');
+      }
+    });
+
+    // Кнопка запуска камеры/MediaPipe
+    startBtn.addEventListener('click', async () => {
+      try {
+        startBtn.disabled = true;
+        setStatus('запрашиваем камеру…');
+        // Проверка getUserMedia для ранней диагностики
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
+        // Не показываем «лишний» поток — MediaPipe Camera сам повесит свой stream,
+        // но этот вызов помогает заранее запросить разрешение и отловить ошибки.
+        for (const track of stream.getTracks()) track.stop();
+
+        await initHands();
+        setStatus('камера активна, распознаём руку…');
+        badnews.style.display = 'none';
+      } catch (err) {
+        console.error(err);
+        setStatus('ошибка доступа к камере');
+        badnews.style.display = 'grid';
+        startBtn.disabled = false;
+      }
+    });
+
+    // Авто‑предупреждение, если не https
+    if (location.protocol !== 'https:' && location.hostname !== 'localhost') {
+      badnews.style.display = 'grid';
+    }
+
+    // Старт рендера
+    requestAnimationFrame(animate);
+  </script>
+</body>
+</html>
